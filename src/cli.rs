@@ -108,6 +108,38 @@ pub struct ServeArgs {
         help = "gRPC server bind address (e.g. 0.0.0.0:50051)"
     )]
     pub listen_addr: Option<String>,
+
+    #[arg(long, help = "Enable or disable OAuth 2.0 / OIDC authentication")]
+    pub oauth_enabled: Option<bool>,
+
+    #[arg(long, help = "OIDC issuer URL for discovery")]
+    pub oauth_issuer_url: Option<String>,
+
+    #[arg(long, help = "Explicit JWKS URI override")]
+    pub oauth_jwks_uri: Option<String>,
+
+    #[arg(
+        long = "oauth-audience",
+        value_delimiter = ',',
+        help = "Expected JWT audience(s)"
+    )]
+    pub oauth_audiences: Vec<String>,
+
+    #[arg(
+        long = "oauth-required-scope",
+        value_delimiter = ',',
+        help = "Required OAuth scope(s)"
+    )]
+    pub oauth_required_scopes: Vec<String>,
+
+    #[arg(long, help = "Disable JWT aud claim validation")]
+    pub oauth_skip_audience_validation: bool,
+
+    #[arg(
+        long,
+        help = "Path to PEM CA certificate bundle for OIDC/JWKS HTTPS requests"
+    )]
+    pub oauth_ca_cert: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]

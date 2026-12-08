@@ -48,6 +48,84 @@ password = "root"
 
 ---
 
+## OAuth 2.0 / OIDC Authentication & RBAC
+
+`solid-api serve` supports acting as an **OAuth 2.0 / OIDC Resource Server** with local JWT verification (via OIDC Discovery + cached JWKS), SurrealDB `user_profile` claim synchronization, and method-level RBAC.
+
+By default, OAuth is **disabled** (passthrough mode) unless `oauth.enabled = true`, `oauth.issuer_url`, or `oauth.jwks_uri` is configured.
+
+### `[oauth]` Configuration (`config/default.toml` / `config/local.toml`)
+
+```toml
+[oauth]
+enabled = true
+issuer_url = "https://auth.example.com/realms/solidflow"
+# jwks_uri = "https://auth.example.com/realms/solidflow/protocol/openid-connect/certs"
+audiences = ["solid-api"]
+validate_audience = true
+required_scopes = ["openid"]
+allowed_algorithms = ["RS256", "RS384", "RS512", "ES256", "ES384", "EdDSA", "PS256", "PS384", "PS512"]
+role_claims = ["solidflow_role", "roles", "realm_access.roles", "groups"]
+username_claim = "preferred_username"
+auto_provision_users = true
+default_role = "viewer"
+jwks_cache_ttl_secs = 3600
+jwks_min_refresh_interval_secs = 30
+leeway_secs = 60
+http_timeout_secs = 10
+# ca_cert_path = "/etc/ssl/certs/idp-ca.pem"
+
+[oauth.role_map]
+solidflow-admins = "admin"
+solidflow-creators = "creator"
+```
+
+### OAuth Environment Variable Overrides & CLI Flags
+
+| Environment Variable | CLI Flag (`serve`) | Description | Default |
+| :--- | :--- | :--- | :--- |
+| `OAUTH_ENABLED` | `--oauth-enabled <BOOL>` | Explicitly enable/disable OAuth | Auto (`issuer_url`/`jwks_uri` set) |
+| `OAUTH_ISSUER_URL` | `--oauth-issuer-url <URL>` | OIDC issuer URL for discovery & `iss` check | `None` |
+| `OAUTH_JWKS_URI` | `--oauth-jwks-uri <URL>` | Explicit JWKS URI override | Discovered from OIDC |
+| `OAUTH_AUDIENCES` | `--oauth-audience <AUD>` | Expected JWT `aud` values (comma-separated) | `[]` |
+| `OAUTH_VALIDATE_AUDIENCE` | `--oauth-skip-audience-validation` | Require/validate `aud` claim (`false` / flag disables) | `true` |
+| `OAUTH_REQUIRED_SCOPES` | `--oauth-required-scope <SCOPE>` | Required OAuth scopes (`scope`/`scp`, comma-separated) | `[]` |
+| `OAUTH_ALLOWED_ALGORITHMS` | — | Allowed JWT signing algorithms | Asymmetric algs (`RS*`,`ES*`,`EdDSA`,`PS*`) |
+| `OAUTH_ROLE_CLAIMS` | — | Dot-paths inspected for `PlatformRole` | `solidflow_role,roles,realm_access.roles,groups` |
+| `OAUTH_USERNAME_CLAIM` | — | Preferred username claim | `preferred_username` |
+| `OAUTH_AUTO_PROVISION_USERS` | — | Auto-create `user_profile:<sub>` on login | `true` |
+| `OAUTH_DEFAULT_ROLE` | — | Fallback role when JWT has no matching role | `viewer` |
+| `OAUTH_JWKS_CACHE_TTL_SECS` | — | JWKS cache TTL in seconds | `3600` |
+| `OAUTH_JWKS_MIN_REFRESH_INTERVAL_SECS` | — | Min seconds between unknown-`kid` refreshes | `30` |
+| `OAUTH_LEEWAY_SECS` | — | Clock skew leeway for `exp` / `nbf` | `60` |
+| `OAUTH_HTTP_TIMEOUT_SECS` | — | HTTP timeout for discovery & JWKS | `10` |
+| `OAUTH_CA_CERT_PATH` | `--oauth-ca-cert <PATH>` | PEM CA bundle for internal/self-signed IdPs | `None` |
+
+### Calling Authenticated gRPC Endpoints (`grpcurl`)
+
+Pass the OAuth access token via gRPC `authorization` metadata. Passing an empty `sub_or_username` to `GetUser`, `GetEffectiveAccess`, or `ListUserGroups` inspects the authenticated caller's own record:
+
+```bash
+grpcurl -plaintext -import-path proto -proto solid/v1/solid.proto \
+  -H "authorization: Bearer $ACCESS_TOKEN" \
+  -d '{}' \
+  localhost:50051 solid.v1.UserProvisioningService/GetEffectiveAccess
+```
+
+### Per-RPC RBAC Matrix
+
+Effective role resolution follows `roleOverride ?? simulatedRole ?? idpRole`, preserving admin overrides in SurrealDB across OAuth logins:
+
+| Capability / Role | Minimum Role | Permitted gRPC Methods |
+| :--- | :--- | :--- |
+| **Authenticated** (`can_access_library`) | `viewer` | `GetUser` (self/admin), `GetEffectiveAccess` (self/admin), `ListUserGroups` (self/admin), `GetGroup`, `ListGroups`, `ListGroupMembers`, `GetDashboard`, `ListDashboards`, `GetWorkflow`, `ListWorkflows`, `GetProto`, `ListProtos`, `GetCaCert`, `ListCaCerts` |
+| **Dashboards** (`can_edit_dashboards`) | `user` | `CreateDashboard`, `UpdateDashboard`, `DeleteDashboard`, `SaveUserNamespace` (self/admin) |
+| **Groups** (`can_manage_groups`) | `user` | `CreateGroup` (self/admin owner), `DeleteGroup` (owner/manager/admin), `AssignGroupMember` (owner/manager/admin), `RemoveGroupMember` (owner/manager/admin) |
+| **Workflows, Connections & Registry** (`can_manage_workflows`, `can_manage_connections`, `can_manage_protos`, `can_manage_cas`) | `creator` | `CreateWorkflow`, `UpdateWorkflow`, `DeleteWorkflow`, `CloneWorkflow`, `CreateConnection`, `GetConnection`, `ListConnections`, `UpdateConnection`, `DeleteConnection`, `UploadProto`, `UpdateProto`, `DeleteProto`, `UploadCaCert`, `UpdateCaCert`, `DeleteCaCert` |
+| **Database & Platform Admin** (`can_manage_database`, `is_admin`) | `admin` | `InitSchema`, `ProvisionUser`, `ListUsers`, `UpdateUser`, `AssignPlatformRole`, `DeleteUser`, `ProvisionDbUser`, `ListDbUsers`, `RemoveDbUser`, `ListDatabases`, `CreateDatabase`, `UpdateDatabaseMeta`, `ExecuteQuery` |
+
+---
+
 ## Running `solid-api`
 
 ### Start the Tonic gRPC Server

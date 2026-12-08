@@ -1,5 +1,6 @@
 use tonic::{Request, Response, Status};
 
+use crate::error::AppError;
 use crate::grpc::pb::connection_service_server::ConnectionService;
 use crate::grpc::pb::dashboard_service_server::DashboardService;
 use crate::grpc::pb::database_service_server::DatabaseService;
@@ -19,6 +20,7 @@ use crate::models::{
     UpdateUserRequest as ModelUpdateUserRequest, UpdateWorkflowInput, UploadCaCertInput,
     UploadProtoInput, UserProfile, WorkflowRecord,
 };
+use crate::oauth::AuthContext;
 use crate::schema::ensure_schema;
 use crate::store::Store;
 
@@ -32,6 +34,33 @@ pub type GrpcUserProvisioningService = GrpcSolidService;
 impl GrpcSolidService {
     pub fn new(store: Store) -> Self {
         Self { store }
+    }
+}
+
+fn auth_context<T>(request: &Request<T>) -> Option<&AuthContext> {
+    request.extensions().get::<AuthContext>()
+}
+
+fn resolve_target_user(raw: &str, auth: Option<&AuthContext>) -> Result<String, Status> {
+    let Some(ctx) = auth else {
+        return Ok(raw.to_string());
+    };
+    if raw.trim().is_empty() {
+        return Ok(ctx.access.sub.clone());
+    }
+    if !ctx.is_admin_or_self(raw) {
+        return Err(Status::permission_denied(
+            "Cannot access or modify another user's profile",
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+fn resolve_owner(raw: String, auth: Option<&AuthContext>) -> Option<String> {
+    if !raw.trim().is_empty() {
+        Some(raw)
+    } else {
+        auth.map(|a| a.access.sub.clone())
     }
 }
 
@@ -305,12 +334,10 @@ impl UserProvisioningService for GrpcSolidService {
         &self,
         request: Request<GetUserRequest>,
     ) -> Result<Response<UserProfileMsg>, Status> {
+        let auth = auth_context(&request).cloned();
         let req = request.into_inner();
-        let user = self
-            .store
-            .get_user(&req.sub_or_username)
-            .await
-            .map_err(Status::from)?;
+        let target = resolve_target_user(&req.sub_or_username, auth.as_ref())?;
+        let user = self.store.get_user(&target).await.map_err(Status::from)?;
 
         Ok(Response::new(user.into()))
     }
@@ -413,10 +440,12 @@ impl UserProvisioningService for GrpcSolidService {
         &self,
         request: Request<GetUserRequest>,
     ) -> Result<Response<EffectiveAccessContextMsg>, Status> {
+        let auth = auth_context(&request).cloned();
         let req = request.into_inner();
+        let target = resolve_target_user(&req.sub_or_username, auth.as_ref())?;
         let ctx = self
             .store
-            .get_effective_access(&req.sub_or_username)
+            .get_effective_access(&target)
             .await
             .map_err(Status::from)?;
 
@@ -427,12 +456,28 @@ impl UserProvisioningService for GrpcSolidService {
         &self,
         request: Request<CreateGroupRequest>,
     ) -> Result<Response<GroupNamespaceMsg>, Status> {
+        let auth = auth_context(&request).cloned();
         let req = request.into_inner();
+        let owner = if !req.owner.trim().is_empty() {
+            if let Some(ctx) = &auth
+                && !ctx.is_admin_or_self(&req.owner)
+            {
+                return Err(Status::permission_denied(
+                    "Cannot create a group owned by another user",
+                ));
+            }
+            req.owner
+        } else {
+            auth.as_ref()
+                .map(|ctx| ctx.access.sub.clone())
+                .unwrap_or_default()
+        };
+
         let group = self
             .store
             .create_group(ModelCreateGroupRequest {
                 name: req.name,
-                owner: req.owner,
+                owner,
                 description: if req.description.is_empty() {
                     None
                 } else {
@@ -473,7 +518,30 @@ impl UserProvisioningService for GrpcSolidService {
         &self,
         request: Request<DeleteGroupRequest>,
     ) -> Result<Response<DeleteResponse>, Status> {
+        let auth = auth_context(&request).cloned();
         let req = request.into_inner();
+        if let Some(ctx) = &auth
+            && !ctx.is_admin()
+        {
+            match self.store.get_group(&req.name).await {
+                Ok(group) => {
+                    if !ctx.can_manage_group(&group.name, &group.owner) {
+                        return Err(Status::permission_denied(format!(
+                            "Insufficient permissions to delete group '{}'",
+                            group.name
+                        )));
+                    }
+                }
+                Err(AppError::NotFound(_)) => {
+                    return Ok(Response::new(DeleteResponse {
+                        success: false,
+                        message: "Group not found".to_string(),
+                    }));
+                }
+                Err(e) => return Err(Status::from(e)),
+            }
+        }
+
         let deleted = self
             .store
             .delete_group(&req.name)
@@ -494,7 +562,24 @@ impl UserProvisioningService for GrpcSolidService {
         &self,
         request: Request<AssignGroupMemberRequest>,
     ) -> Result<Response<GroupMemberMsg>, Status> {
+        let auth = auth_context(&request).cloned();
         let req = request.into_inner();
+        if let Some(ctx) = &auth
+            && !ctx.is_admin()
+        {
+            let group = self
+                .store
+                .get_group(&req.group_name)
+                .await
+                .map_err(Status::from)?;
+            if !ctx.can_manage_group(&group.name, &group.owner) {
+                return Err(Status::permission_denied(format!(
+                    "Insufficient permissions to manage members of group '{}'",
+                    group.name
+                )));
+            }
+        }
+
         let rights: Vec<GroupRight> = req
             .rights
             .iter()
@@ -508,11 +593,7 @@ impl UserProvisioningService for GrpcSolidService {
                 ModelAssignGroupMemberRequest {
                     username: req.username,
                     rights,
-                    assigned_by: if req.assigned_by.is_empty() {
-                        None
-                    } else {
-                        Some(req.assigned_by)
-                    },
+                    assigned_by: resolve_owner(req.assigned_by, auth.as_ref()),
                 },
             )
             .await
@@ -525,7 +606,24 @@ impl UserProvisioningService for GrpcSolidService {
         &self,
         request: Request<RemoveGroupMemberRequest>,
     ) -> Result<Response<DeleteResponse>, Status> {
+        let auth = auth_context(&request).cloned();
         let req = request.into_inner();
+        if let Some(ctx) = &auth
+            && !ctx.is_admin()
+        {
+            let group = self
+                .store
+                .get_group(&req.group_name)
+                .await
+                .map_err(Status::from)?;
+            if !ctx.can_manage_group(&group.name, &group.owner) {
+                return Err(Status::permission_denied(format!(
+                    "Insufficient permissions to manage members of group '{}'",
+                    group.name
+                )));
+            }
+        }
+
         let removed = self
             .store
             .remove_group_member(&req.group_name, &req.username)
@@ -562,10 +660,12 @@ impl UserProvisioningService for GrpcSolidService {
         &self,
         request: Request<ListUserGroupsRequest>,
     ) -> Result<Response<ListGroupMembersResponse>, Status> {
+        let auth = auth_context(&request).cloned();
         let req = request.into_inner();
+        let target = resolve_target_user(&req.sub_or_username, auth.as_ref())?;
         let members = self
             .store
-            .list_user_groups(&req.sub_or_username)
+            .list_user_groups(&target)
             .await
             .map_err(Status::from)?;
 
@@ -655,6 +755,7 @@ impl DashboardService for GrpcSolidService {
         &self,
         request: Request<CreateDashboardRequest>,
     ) -> Result<Response<DashboardMsg>, Status> {
+        let auth = auth_context(&request).cloned();
         let req = request.into_inner();
         let dashboard = self
             .store
@@ -670,11 +771,7 @@ impl DashboardService for GrpcSolidService {
                 } else {
                     Some(req.description)
                 },
-                owner: if req.owner.is_empty() {
-                    None
-                } else {
-                    Some(req.owner)
-                },
+                owner: resolve_owner(req.owner, auth.as_ref()),
                 slug: if req.slug.is_empty() {
                     None
                 } else {
@@ -783,10 +880,12 @@ impl DashboardService for GrpcSolidService {
         &self,
         request: Request<SaveUserNamespaceRequest>,
     ) -> Result<Response<SaveUserNamespaceResponse>, Status> {
+        let auth = auth_context(&request).cloned();
         let req = request.into_inner();
+        let target = resolve_target_user(&req.sub_or_username, auth.as_ref())?;
         let (sub, namespace) = self
             .store
-            .save_user_namespace(&req.sub_or_username, &req.namespace)
+            .save_user_namespace(&target, &req.namespace)
             .await
             .map_err(Status::from)?;
 
@@ -804,6 +903,7 @@ impl WorkflowService for GrpcSolidService {
         &self,
         request: Request<CreateWorkflowRequest>,
     ) -> Result<Response<WorkflowMsg>, Status> {
+        let auth = auth_context(&request).cloned();
         let req = request.into_inner();
         let workflow = self
             .store
@@ -819,11 +919,7 @@ impl WorkflowService for GrpcSolidService {
                 } else {
                     Some(req.description)
                 },
-                owner: if req.owner.is_empty() {
-                    None
-                } else {
-                    Some(req.owner)
-                },
+                owner: resolve_owner(req.owner, auth.as_ref()),
                 schedule: if req.schedule.is_empty() {
                     None
                 } else {
@@ -956,6 +1052,7 @@ impl WorkflowService for GrpcSolidService {
         &self,
         request: Request<CloneWorkflowRequest>,
     ) -> Result<Response<WorkflowMsg>, Status> {
+        let auth = auth_context(&request).cloned();
         let req = request.into_inner();
         let workflow = self
             .store
@@ -966,11 +1063,7 @@ impl WorkflowService for GrpcSolidService {
                 } else {
                     Some(req.new_name)
                 },
-                if req.owner.is_empty() {
-                    None
-                } else {
-                    Some(req.owner)
-                },
+                resolve_owner(req.owner, auth.as_ref()),
             )
             .await
             .map_err(Status::from)?;
@@ -989,6 +1082,7 @@ impl ConnectionService for GrpcSolidService {
         &self,
         request: Request<CreateConnectionRequest>,
     ) -> Result<Response<ConnectionMsg>, Status> {
+        let auth = auth_context(&request).cloned();
         let req = request.into_inner();
         let conn = self
             .store
@@ -1005,11 +1099,7 @@ impl ConnectionService for GrpcSolidService {
                 } else {
                     Some(req.description)
                 },
-                owner: if req.owner.is_empty() {
-                    None
-                } else {
-                    Some(req.owner)
-                },
+                owner: resolve_owner(req.owner, auth.as_ref()),
                 visibility: if req.visibility.is_empty() {
                     None
                 } else {
@@ -1124,6 +1214,7 @@ impl RegistryService for GrpcSolidService {
         &self,
         request: Request<UploadProtoRequest>,
     ) -> Result<Response<ProtoFileMsg>, Status> {
+        let auth = auth_context(&request).cloned();
         let req = request.into_inner();
         let proto = self
             .store
@@ -1135,11 +1226,7 @@ impl RegistryService for GrpcSolidService {
                 },
                 name: req.name,
                 content: req.content,
-                owner: if req.owner.is_empty() {
-                    None
-                } else {
-                    Some(req.owner)
-                },
+                owner: resolve_owner(req.owner, auth.as_ref()),
                 visibility: if req.visibility.is_empty() {
                     None
                 } else {
@@ -1232,6 +1319,7 @@ impl RegistryService for GrpcSolidService {
         &self,
         request: Request<UploadCaCertRequest>,
     ) -> Result<Response<CaCertMsg>, Status> {
+        let auth = auth_context(&request).cloned();
         let req = request.into_inner();
         let cert = self
             .store
@@ -1243,11 +1331,7 @@ impl RegistryService for GrpcSolidService {
                 },
                 name: req.name,
                 content: req.content,
-                owner: if req.owner.is_empty() {
-                    None
-                } else {
-                    Some(req.owner)
-                },
+                owner: resolve_owner(req.owner, auth.as_ref()),
                 visibility: if req.visibility.is_empty() {
                     None
                 } else {
@@ -1354,16 +1438,13 @@ impl DatabaseService for GrpcSolidService {
         &self,
         request: Request<CreateDatabaseRequest>,
     ) -> Result<Response<DatabaseMetaMsg>, Status> {
+        let auth = auth_context(&request).cloned();
         let req = request.into_inner();
         let meta = self
             .store
             .create_database(CreateDatabaseInput {
                 name: req.name,
-                owner: if req.owner.is_empty() {
-                    None
-                } else {
-                    Some(req.owner)
-                },
+                owner: resolve_owner(req.owner, auth.as_ref()),
                 tags: req.tags,
             })
             .await

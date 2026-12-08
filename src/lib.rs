@@ -6,6 +6,7 @@ pub mod error;
 pub mod grpc;
 pub mod mcp;
 pub mod models;
+pub mod oauth;
 pub mod schema;
 pub mod store;
 

@@ -15,6 +15,7 @@ use crate::models::{
     UpdateDatabaseMetaInput, UpdateProtoInput, UpdateUserRequest, UpdateWorkflowInput,
     UploadCaCertInput, UploadProtoInput, UserProfile, WorkflowRecord,
 };
+use crate::oauth::VerifiedToken;
 use crate::schema::ensure_schema;
 
 #[derive(Debug, Clone)]
@@ -112,6 +113,16 @@ impl Store {
         }
 
         db.use_ns(&cfg.namespace).use_db(&cfg.database).await?;
+
+        if let Ok(version) = db.version().await {
+            tracing::info!(
+                %version,
+                endpoint = %cfg.endpoint,
+                namespace = %cfg.namespace,
+                database = %cfg.database,
+                "Connected to SurrealDB"
+            );
+        }
 
         // Initialize table schemas and unique indexes
         let _ = ensure_schema(&db).await;
@@ -387,7 +398,160 @@ impl Store {
         sub_or_username: &str,
     ) -> Result<EffectiveAccessContext, AppError> {
         let user = self.get_user(sub_or_username).await?;
+        self.build_effective_access(user).await
+    }
 
+    /// Synchronizes an OAuth-authenticated caller with `user_profile:<sub>` and computes
+    /// their live [`EffectiveAccessContext`] (preserving any admin `roleOverride` / `simulatedRole`).
+    pub async fn sync_oauth_user(
+        &self,
+        token: &VerifiedToken,
+        auto_provision: bool,
+        default_role: PlatformRole,
+    ) -> Result<EffectiveAccessContext, AppError> {
+        let sub = token.sub.trim();
+        if sub.is_empty() {
+            return Err(AppError::Unauthenticated(
+                "Token subject cannot be empty".into(),
+            ));
+        }
+
+        let existing: Option<UserProfile> = self.db.select(("user_profile", sub)).await?;
+        let user = match existing {
+            Some(mut user) => {
+                let mut changed = false;
+
+                if let Some(name) = &token.name
+                    && user.name.as_deref() != Some(name.as_str())
+                {
+                    user.name = Some(name.clone());
+                    changed = true;
+                }
+
+                if let Some(email) = &token.email
+                    && user.email.as_deref() != Some(email.as_str())
+                {
+                    user.email = Some(email.clone());
+                    changed = true;
+                }
+
+                if let Some(idp_role) = token.idp_role
+                    && user.idp_role != idp_role
+                {
+                    user.idp_role = idp_role;
+                    changed = true;
+                }
+
+                if user.last_jwt_claims.as_ref() != Some(&token.raw_claims) {
+                    user.last_jwt_claims = Some(token.raw_claims.clone());
+                    changed = true;
+                }
+
+                if user.last_jwt_header.as_ref() != Some(&token.raw_header) {
+                    user.last_jwt_header = Some(token.raw_header.clone());
+                    changed = true;
+                }
+
+                if changed {
+                    user.updated_at = Self::now_iso();
+                    let updated: Option<UserProfile> = self
+                        .db
+                        .upsert(("user_profile", user.sub.as_str()))
+                        .content(user.clone())
+                        .await?;
+                    updated.unwrap_or(user)
+                } else {
+                    user
+                }
+            }
+            None => {
+                if !auto_provision {
+                    return Err(AppError::Unauthorized(format!(
+                        "User '{sub}' is not provisioned"
+                    )));
+                }
+
+                let username = self.allocate_unique_username(&token.username, sub).await?;
+                let now = Self::now_iso();
+                let new_user = UserProfile {
+                    sub: sub.to_string(),
+                    username,
+                    name: token.name.clone(),
+                    email: token.email.clone(),
+                    idp_role: token.idp_role.unwrap_or(default_role),
+                    role_override: None,
+                    simulated_role: None,
+                    namespace: None,
+                    group_grants: Vec::new(),
+                    disabled_groups: Vec::new(),
+                    disable_owner_bypass: false,
+                    last_jwt_claims: Some(token.raw_claims.clone()),
+                    last_jwt_header: Some(token.raw_header.clone()),
+                    created_at: Some(now.clone()),
+                    updated_at: now,
+                };
+
+                let created: Option<UserProfile> = self
+                    .db
+                    .upsert(("user_profile", sub))
+                    .content(new_user.clone())
+                    .await?;
+                created.unwrap_or(new_user)
+            }
+        };
+
+        self.build_effective_access(user).await
+    }
+
+    async fn username_exists(&self, username: &str) -> Result<bool, AppError> {
+        let mut resp = self
+            .db
+            .query("SELECT * FROM user_profile WHERE username = $username LIMIT 1;")
+            .bind(("username", username.to_string()))
+            .await?;
+        let existing: Vec<UserProfile> = resp.take(0)?;
+        Ok(!existing.is_empty())
+    }
+
+    async fn allocate_unique_username(
+        &self,
+        preferred: &str,
+        sub: &str,
+    ) -> Result<String, AppError> {
+        let mut base = Self::normalize_name(preferred);
+        if base.is_empty() {
+            base = Self::normalize_name(sub);
+        }
+        if base.is_empty() {
+            base = "user".to_string();
+        }
+
+        if !self.username_exists(&base).await? {
+            return Ok(base);
+        }
+
+        let suffix: String = sub
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .take(8)
+            .collect();
+
+        if !suffix.is_empty() {
+            let candidate = format!("{base}_{suffix}");
+            if !self.username_exists(&candidate).await? {
+                return Ok(candidate);
+            }
+        }
+
+        let random_suffix = &Uuid::new_v4().simple().to_string()[..8];
+        Ok(format!("{base}_{random_suffix}"))
+    }
+
+    async fn build_effective_access(
+        &self,
+        user: UserProfile,
+    ) -> Result<EffectiveAccessContext, AppError> {
         let platform_role = user
             .role_override
             .or(user.simulated_role)
@@ -729,10 +893,8 @@ impl Store {
     pub async fn list_db_users(&self) -> Result<Vec<DbUserRecord>, AppError> {
         let mut results = Vec::new();
 
-        for (info_sql, level_label) in [
-            ("INFO FOR DB;", "DATABASE"),
-            ("INFO FOR NS;", "NAMESPACE"),
-        ] {
+        for (info_sql, level_label) in [("INFO FOR DB;", "DATABASE"), ("INFO FOR NS;", "NAMESPACE")]
+        {
             if let Ok(mut resp) = self.db.query(info_sql).await
                 && let Ok(Some(info)) = resp.take::<Option<serde_json::Value>>(0)
                 && let Some(users_map) = info.get("users").and_then(|u| u.as_object())

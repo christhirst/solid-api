@@ -376,18 +376,24 @@ pub struct ConnectionRecord {
 #[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
 pub struct ProtoFileRecord {
     #[serde(default)]
+    #[surreal(default)]
     pub record_id: String,
     pub name: String,
     pub content: String,
     #[serde(default)]
+    #[surreal(default)]
     pub owner: String,
     #[serde(default = "default_visibility")]
+    #[surreal(default = "default_visibility")]
     pub visibility: String,
     #[serde(default)]
+    #[surreal(default)]
     pub tags: Vec<String>,
     #[serde(default)]
+    #[surreal(default)]
     pub created_at: String,
     #[serde(default)]
+    #[surreal(default)]
     pub updated_at: String,
 }
 

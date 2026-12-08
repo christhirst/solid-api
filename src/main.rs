@@ -5,25 +5,31 @@ use solid_api::cli::{
 };
 use solid_api::config::AppConfig;
 use solid_api::error::AppError;
-use solid_api::grpc::GrpcSolidService;
-use solid_api::grpc::pb::connection_service_server::ConnectionServiceServer;
-use solid_api::grpc::pb::dashboard_service_server::DashboardServiceServer;
-use solid_api::grpc::pb::database_service_server::DatabaseServiceServer;
-use solid_api::grpc::pb::registry_service_server::RegistryServiceServer;
-use solid_api::grpc::pb::user_provisioning_service_server::UserProvisioningServiceServer;
-use solid_api::grpc::pb::workflow_service_server::WorkflowServiceServer;
+use solid_api::grpc::build_grpc_router;
 use solid_api::mcp::run_mcp_stdio;
 use solid_api::models::{
     AssignGroupMemberRequest, CreateGroupRequest, GroupRight, PlatformRole, ProvisionDbUserRequest,
     ProvisionUserRequest, UploadCaCertInput, UploadProtoInput,
 };
+use solid_api::oauth::{OAuthLayer, OAuthValidator};
 use solid_api::schema::ensure_schema;
 use solid_api::store::Store;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// Thread stack size (10 MiB) required by `SurrealDB` v4 when running the embedded engine.
+const TOKIO_THREAD_STACK_SIZE: usize = 10 * 1024 * 1024;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(TOKIO_THREAD_STACK_SIZE)
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Log to stderr so stdout remains clean for `solid-api mcp` JSON-RPC 2.0 communication
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -221,7 +227,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", serde_json::to_string_pretty(&users)?);
             }
             DbUserCommands::Remove { username, level } => {
-                store.remove_db_user_with_level(&username, Some(&level)).await?;
+                store
+                    .remove_db_user_with_level(&username, Some(&level))
+                    .await?;
                 println!("Database user '{username}' removed (level: {level}).");
             }
         },
@@ -330,25 +338,64 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn run_server(
     store: Store,
-    config: AppConfig,
+    mut config: AppConfig,
     args: ServeArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(enabled) = args.oauth_enabled {
+        config.oauth.enabled = Some(enabled);
+    }
+    if let Some(issuer_url) = args.oauth_issuer_url {
+        config.oauth.issuer_url = Some(issuer_url);
+    }
+    if let Some(jwks_uri) = args.oauth_jwks_uri {
+        config.oauth.jwks_uri = Some(jwks_uri);
+    }
+    if !args.oauth_audiences.is_empty() {
+        config.oauth.audiences = args.oauth_audiences;
+    }
+    if !args.oauth_required_scopes.is_empty() {
+        config.oauth.required_scopes = args.oauth_required_scopes;
+    }
+    if args.oauth_skip_audience_validation {
+        config.oauth.validate_audience = false;
+    }
+    if let Some(ca_cert) = args.oauth_ca_cert {
+        config.oauth.ca_cert_path = Some(ca_cert);
+    }
+
+    let oauth_layer = if config.oauth.is_active() {
+        config.oauth.validate()?;
+        if !config.oauth.validate_audience {
+            tracing::warn!(
+                "OAuth audience validation is disabled; configure oauth.audiences in production"
+            );
+        }
+
+        let default_role = config.oauth.parse_default_role()?;
+        let auto_provision_users = config.oauth.auto_provision_users;
+        let validator = Arc::new(OAuthValidator::new(config.oauth.clone())?);
+        validator.warm_up().await;
+
+        tracing::info!(
+            issuer = ?config.oauth.issuer_url,
+            jwks_uri = ?config.oauth.jwks_uri,
+            auto_provision_users,
+            default_role = %default_role,
+            "OAuth 2.0 / OIDC Bearer authentication enabled"
+        );
+
+        OAuthLayer::enabled(validator, store.clone(), auto_provision_users, default_role)
+    } else {
+        tracing::info!("OAuth authentication is disabled (passthrough mode)");
+        OAuthLayer::disabled()
+    };
+
     let addr_str = args.listen_addr.unwrap_or(config.server.listen_addr);
     let addr: SocketAddr = addr_str.parse()?;
 
     tracing::info!("Starting solid-api Tonic gRPC server on {addr}");
 
-    let svc = GrpcSolidService::new(store);
-
-    tonic::transport::Server::builder()
-        .add_service(UserProvisioningServiceServer::new(svc.clone()))
-        .add_service(DashboardServiceServer::new(svc.clone()))
-        .add_service(WorkflowServiceServer::new(svc.clone()))
-        .add_service(ConnectionServiceServer::new(svc.clone()))
-        .add_service(RegistryServiceServer::new(svc.clone()))
-        .add_service(DatabaseServiceServer::new(svc))
-        .serve(addr)
-        .await?;
+    build_grpc_router(store, oauth_layer).serve(addr).await?;
 
     Ok(())
 }

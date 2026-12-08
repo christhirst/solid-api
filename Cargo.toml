@@ -7,11 +7,14 @@ edition = "2024"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 config = { version = "0.15", default-features = false, features = ["toml"] }
+http = "1"
+jsonwebtoken = { version = "10.4", features = ["aws_lc_rs"] }
 prost = "0.14.4"
 prost-types = "0.14.4"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-surrealdb = { version = "3.2.4", default-features = false, features = [
+surrealdb = { version = "4.0.2", default-features = false, features = [
     "kv-mem",
     "protocol-ws",
     "protocol-http",
@@ -22,9 +25,14 @@ tokio = { version = "1.43", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic = "0.14.6"
 tonic-prost = "0.14.6"
+tower = "0.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.13", features = ["v4", "serde"] }
+
+[dev-dependencies]
+aws-lc-rs = "1"
+axum = "0.8"
 
 [build-dependencies]
 protoc-bin-vendored = "3.3.0"

@@ -7,3 +7,28 @@ namespace = "solidflow"
 database = "main"
 username = "solid"
 password = "sol1d"
+
+# Optional OAuth 2.0 / OIDC Resource Server authentication & RBAC for `solid-api serve`.
+# Automatically activates if `issuer_url` or `jwks_uri` is configured (unless `enabled = false`).
+# [oauth]
+# enabled = true
+# issuer_url = "https://auth.example.com/realms/solidflow"
+# jwks_uri = "https://auth.example.com/realms/solidflow/protocol/openid-connect/certs"
+# audiences = ["solid-api"]
+# validate_audience = true
+# required_scopes = []
+# allowed_algorithms = ["RS256", "RS384", "RS512", "ES256", "ES384", "EdDSA", "PS256", "PS384", "PS512"]
+# role_claims = ["solidflow_role", "roles", "realm_access.roles", "groups"]
+# username_claim = "preferred_username"
+# auto_provision_users = true
+# default_role = "viewer"
+# jwks_cache_ttl_secs = 3600
+# jwks_min_refresh_interval_secs = 30
+# leeway_secs = 60
+# http_timeout_secs = 10
+# ca_cert_path = "/etc/ssl/certs/idp-ca.pem"
+#
+# [oauth.role_map]
+# solidflow-admins = "admin"
+# solidflow-creators = "creator"
+
